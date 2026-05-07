@@ -15,6 +15,7 @@ from lmcache.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.utils import CacheEngineKey, _lmcache_nvtx_annotate
 from lmcache.v1.cache_controller.message import OpType
 from lmcache.v1.config import LMCacheEngineConfig
+from lmcache.v1.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryFormat,
@@ -33,6 +34,12 @@ if TYPE_CHECKING:
     from lmcache.v1.cache_controller.worker import LMCacheWorker
 
 logger = init_logger(__name__)
+
+# Maximum retries for CPU allocation before giving up.
+# 50 attempts × 0.1s sleep = 5s max worker block time,
+# well under vLLM's RPC timeout (~30s).
+# See neuralwatt/inference_frontend#1939.
+MAX_ALLOC_ATTEMPTS = 50
 
 
 class LocalCPUBackend(AllocatorBackendInterface):
@@ -396,11 +403,21 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 f"Auto align cpu size bytes, origin: {origin_cpu_size_bytes}, "
                 f"aligned: {align_cpu_size_bytes}, chunk size: {chunk_size_bytes}"
             )
+            # MLA fix: resolve format from metadata.use_mla instead of
+            # hardcoding KV_2LTD. For MLA models (GLM-5, DeepSeek V3), the
+            # P2PBackend allocates with KV_MLA_FMT, so the allocator's
+            # underlying pages must also be laid out for the MLA format —
+            # otherwise token_dim() diverges between allocator and backend
+            # and unfull-chunk shape adjustment targets the wrong axis.
+            p2p_fmt = (
+                MemoryFormat.KV_MLA_FMT if metadata.use_mla
+                else MemoryFormat.KV_2LTD
+            )
             paged_mem_allocator.init_cpu_memory_allocator(
                 align_cpu_size_bytes,
                 shapes=shapes,
                 dtypes=dtypes,
-                fmt=MemoryFormat.KV_2LTD,  # TODO: remove this hardcode
+                fmt=p2p_fmt,
                 numa_mapping=numa_mapping,
             )
             return paged_mem_allocator
@@ -425,11 +442,26 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 and cpu_size > config.lazy_memory_safe_size
             )
             if use_lazy:
-                logger.warning(
-                    "LazyMixedMemoryAllocator is temporarily unavailable; "
-                    "falling back to MixedMemoryAllocator with full allocation. "
-                    "Disable enable_lazy_memory_allocator or reduce "
-                    "max_local_cpu_size to avoid large pinned allocations."
+                init_size = int(
+                    cpu_size_bytes * config.lazy_memory_initial_ratio
+                )
+                align = (
+                    allocator_align_bytes
+                    if allocator_align_bytes is not None
+                    else 256
+                )
+                logger.info(
+                    "Using LazyMemoryAllocator: init %.1f GB, "
+                    "final %.1f GB, align %d",
+                    init_size / (1 << 30),
+                    cpu_size_bytes / (1 << 30),
+                    align,
+                )
+                return LazyMemoryAllocator(
+                    init_size,
+                    cpu_size_bytes,
+                    align_bytes=align,
+                    numa_mapping=numa_mapping,
                 )
             elif config.enable_lazy_memory_allocator:
                 logger.info(
@@ -603,16 +635,25 @@ class LocalCPUBackend(AllocatorBackendInterface):
         if memory_obj is not None or not eviction:
             return memory_obj
 
+        # Compute allocation size for proportional eviction (#1939).
+        if isinstance(shapes, list):
+            alloc_bytes = get_size_bytes(shapes, dtypes)
+        else:
+            alloc_bytes = shapes.numel() * dtypes.itemsize
+        # Target: free 2x the required size to account for fragmentation,
+        # with a 32 MiB floor to cover alignment overhead.
+        target_bytes = max(alloc_bytes * 2, 32 * 1024 * 1024)
+
         evict_keys_count = 0
         num_attempts = 0
         while True:
             # whether or not this request needs to wait or other requests
             wait_other_requests = True
             if self.use_hot:
-                # TODO(Jiayi): optimize `num_candidates` with estimation.
-                # Accurate estimation is hard due to fragmentation
-                num_candidates = 1
-                evict_keys = None
+                # #1939: evict proportionally to the required allocation size
+                # instead of 1 candidate per retry. This reduces warning spam
+                # from O(required_size / avg_entry_size) retries to O(1).
+                freed_bytes = 0
                 with self.cpu_lock:
                     num_candidates = max(1, len(self.hot_cache))
                     evict_keys = self.cache_policy.get_evict_candidates(
@@ -625,13 +666,30 @@ class LocalCPUBackend(AllocatorBackendInterface):
                         logger.debug(
                             f"Evicting {len(evict_keys)} chunks from cpu memory"
                         )
-                        # remove
+                        if not evict_keys:
+                            break
+                        for key in evict_keys:
+                            if key in self.hot_cache:
+                                meta = self.hot_cache[key].metadata
+                                freed_bytes += (
+                                    meta.phy_size
+                                    if meta.phy_size > 0
+                                    else meta.get_size()
+                                )
                         self.batched_remove(evict_keys, force=False)
                         evict_keys_count += len(evict_keys)
-                    else:
-                        self.stats_monitor.update_local_cpu_evict_failed_count(
-                            num_candidates
+
+                    if freed_bytes > 0:
+                        wait_other_requests = False
+                        logger.debug(
+                            "Evicted %d entries (%.1f MiB) from cpu memory "
+                            "to free space for %.1f MiB allocation",
+                            evict_keys_count,
+                            freed_bytes / (1024 * 1024),
+                            alloc_bytes / (1024 * 1024),
                         )
+                    else:
+                        self.stats_monitor.update_local_cpu_evict_failed_count(1)
 
             if wait_other_requests:
                 if not busy_loop:
@@ -656,6 +714,17 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 break
 
             num_attempts += 1
+            if num_attempts >= MAX_ALLOC_ATTEMPTS:
+                logger.error(
+                    "CPU allocation failed after %d attempts. "
+                    "Giving up to prevent worker stall — "
+                    "this store will be skipped (graceful cache miss).",
+                    num_attempts,
+                )
+                self.stats_monitor.update_local_cpu_evict_metrics(
+                    evict_keys_count
+                )
+                return None
             logger.debug(
                 f"Unable to allocate memory object after {num_attempts}"
                 " attempts of local cpu backend allocate()"
@@ -714,19 +783,33 @@ class LocalCPUBackend(AllocatorBackendInterface):
 
         assert isinstance(self.memory_allocator, MixedMemoryAllocator)
 
+        # Compute allocation size for proportional eviction (#1939).
+        # batched_allocate allocates batch_size copies of the shape/dtype.
+        if isinstance(shapes, list):
+            per_obj_bytes = get_size_bytes(shapes, dtypes)
+        else:
+            per_obj_bytes = shapes.numel() * dtypes.itemsize
+        alloc_bytes = per_obj_bytes * batch_size
+        # Target: free 2x the required size to account for fragmentation,
+        # with a 32 MiB floor to cover alignment overhead.
+        target_bytes = max(alloc_bytes * 2, 32 * 1024 * 1024)
+
         evict_keys_count = 0
         num_attempts = 0
         while True:
             wait_other_requests = True
             if self.use_hot:
-                # TODO(Jiayi): optimize `num_candidates` with estimation.
-                # Accurate estimation is hard due to fragmentation
-                num_candidates = 1
-                evict_keys = None
+                # #1939: evict proportionally to the required allocation size
+                # instead of 1 candidate per retry. This reduces warning spam
+                # from O(required_size / avg_entry_size) retries to O(1).
+                freed_bytes = 0
                 with self.cpu_lock:
-                    evict_keys = self.cache_policy.get_evict_candidates(
-                        self.hot_cache, num_candidates=num_candidates
-                    )
+                    while freed_bytes < target_bytes:
+                        evict_keys = self.cache_policy.get_evict_candidates(
+                            self.hot_cache, num_candidates=1
+                        )
+                        if not evict_keys:
+                            break
 
                     # HACK: We assume batch_size=num_layers here.
                     # FIXME: We also assume if the one layer's ref_count > 1 or pinned,
@@ -734,7 +817,9 @@ class LocalCPUBackend(AllocatorBackendInterface):
                     # pinned in the cpu memory. This might not be true.
                     if evict_keys:
                         for evict_key in evict_keys:
-                            evict_key_all_layer = evict_key.split_layers(batch_size)
+                            evict_key_all_layer = evict_key.split_layers(
+                                batch_size
+                            )
 
                             # TODO(Jiayi): batched allocate is not supported through
                             # `batched_remove`. Therefore, features like usage tracking
@@ -763,7 +848,7 @@ class LocalCPUBackend(AllocatorBackendInterface):
                             )
                     if wait_other_requests:
                         self.stats_monitor.update_local_cpu_evict_failed_count(
-                            num_candidates
+                            1
                         )
 
             if wait_other_requests:
@@ -791,6 +876,17 @@ class LocalCPUBackend(AllocatorBackendInterface):
                 break
 
             num_attempts += 1
+            if num_attempts >= MAX_ALLOC_ATTEMPTS:
+                logger.error(
+                    "CPU allocation failed after %d attempts. "
+                    "Giving up to prevent worker stall — "
+                    "this store will be skipped (graceful cache miss).",
+                    num_attempts,
+                )
+                self.stats_monitor.update_local_cpu_evict_metrics(
+                    evict_keys_count
+                )
+                return None
             logger.debug(
                 f"Unable to allocate memory object after {num_attempts}"
                 " attempts of local cpu backend batched_allocate()"
